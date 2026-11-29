@@ -1,0 +1,55 @@
+name: DNS — noteur record
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dns-noteur.yml']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/dns-noteur.yml']
+
+jobs:
+  dns:
+    runs-on: ubuntu-latest
+    # Gated: environment 'production' holds CLOUDFLARE_API_TOKEN and
+    # requires an owner review before the secret is used (same flow as
+    # worker deploys). One-shot ops tool: creates the noteur mint's A
+    # record in the cashu.exchange zone. Idempotent — reports an existing
+    # record without touching it.
+    environment: production
+    steps:
+      - name: Ensure noteur.cashu.exchange A record (idempotent)
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          API="https://api.cloudflare.com/client/v4"
+          H="Authorization: Bearer $CF_TOKEN"
+          echo "== token verify"
+          curl -sS -H "$H" "$API/user/tokens/verify" | jq -c '{success, status: .result.status}'
+          echo "== zone lookup"
+          ZID=$(curl -sS -H "$H" "$API/zones?name=cashu.exchange" | jq -r '.result[0].id // empty')
+          echo "zone: ${ZID:-NOT FOUND}"
+          [ -n "$ZID" ] || { echo "zone lookup failed — token may lack zone access"; exit 1; }
+          echo "== dns read test"
+          READ=$(curl -sS -H "$H" "$API/zones/$ZID/dns_records?per_page=1")
+          echo "$READ" | jq -c '{success, errors}'
+          echo "$READ" | jq -e '.success' >/dev/null || { echo "NO DNS ACCESS — token lacks DNS scope"; exit 1; }
+          echo "== existing record?"
+          EXISTING=$(curl -sS -H "$H" "$API/zones/$ZID/dns_records?type=A&name=noteur.cashu.exchange" | jq -r '.result[0].id // empty')
+          if [ -n "$EXISTING" ]; then
+            echo "record already exists (id $EXISTING):"
+            curl -sS -H "$H" "$API/zones/$ZID/dns_records/$EXISTING" | jq -c '{success, record: .result | {type, name, content, proxied}}'
+            echo "not touching the existing record — done"
+            exit 0
+          fi
+          echo "== creating A record noteur.cashu.exchange -> 46.224.104.12 (DNS only)"
+          CREATE=$(curl -sS -X POST -H "$H" -H "Content-Type: application/json" \
+            "$API/zones/$ZID/dns_records" \
+            --data '{"type":"A","name":"noteur.cashu.exchange","content":"46.224.104.12","ttl":1,"proxied":false}')
+          echo "$CREATE" | jq -c '{success, errors, id: .result.id, name: .result.name, content: .result.content, proxied: .result.proxied}'
+          echo "$CREATE" | jq -e '.success' >/dev/null || { echo "RECORD CREATION FAILED"; exit 1; }
+          echo "== final check"
+          sleep 5
+          curl -sS -H "$H" "$API/zones/$ZID/dns_records?type=A&name=noteur.cashu.exchange" | jq -c '{count: (.result | length), record: .result[0] | {type, name, content, proxied}}'
